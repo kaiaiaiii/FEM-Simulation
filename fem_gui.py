@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 fem_gui.py - Interaktive FEM mit Grafikfenster (Qt + PyVista)
 =============================================================
@@ -24,6 +25,12 @@ Ablauf im Fenster
    oder Tasten C/F; Datei > Ergebnis als VTK exportieren.
    Topologieoptimierung: Spannungsbilder (PNG) und VTK je Iteration koennen in einem Ordner
    gespeichert werden.
+   Farbskala: Werkzeugleiste (Farbe / Skala ...) oder Ansicht > Farbskala (Strg+G): freie Grenzen,
+   Farbverlauf, Umkehren, Farbstufen.
+4b. Weitere Randbedingungen: Moment, Sonderlager (Normal / Zylinder / Feder), Menue "Verbindungen"
+   (Kontakte verbunden / reibungsfrei / Reibung, automatisch zwischen Koerpern, Schrauben mit
+   Vorspannung), Material > Nichtlineares Material (Plastizitaet), Topologieoptimierung mit Ziel
+   (Steifigkeit / Mindeststeifigkeit / Verschiebungsgrenze), Symmetrie und Extrusion.
 7. Datei > Setup speichern (fuer Server) ...   ->  Berechnung ohne Grafik:
        python fem_core.py run setup.json
 """
@@ -309,6 +316,10 @@ class MaterialDialog(QW.QDialog):
 # ==========================================================================
 # Hauptfenster
 # ==========================================================================
+CMAPS = ["turbo", "viridis", "plasma", "inferno", "magma", "jet", "rainbow", "coolwarm", "Spectral_r",
+         "RdYlBu_r", "cividis", "gray", "gray_r"]
+
+
 class MainWindow(QW.QMainWindow):
     CUTS = ["keine", "Clip-Ebene", "Schnitt-Ebene"]
     BAR_TITLES = ["von Mises [MPa]", "u [mm]", "Dichte"]
@@ -340,6 +351,12 @@ class MainWindow(QW.QMainWindow):
         self._marker_names = []
         self._grid4 = None
         self._vol = None
+        self.clims = {}                  # Farbskalengrenzen je Feld ("*" = alle Felder)
+        self.cmap_name = None            # None = Standard je Feld
+        self.cmap_rev = False
+        self.n_colors = 0                # 0 = stufenlos
+        self._auto_clim = (0.0, 1.0)
+        self._pend = {}                  # gemerkte Auswahl fuer Kontakt (A) / Schraube (Kopf)
 
         if self.db:
             self.apply_material(next(iter(self.db)), quiet=True)
@@ -379,6 +396,12 @@ class MainWindow(QW.QMainWindow):
         lay.addWidget(self.bc_list)
         b = QW.QPushButton("Auswahl entfernen")
         b.clicked.connect(lambda checked=False: self.remove_bc())
+        lay.addWidget(b)
+        lay.addWidget(QW.QLabel("<b>Kontakte &amp; Schrauben</b>"))
+        self.conn_list = QW.QListWidget()
+        lay.addWidget(self.conn_list)
+        b = QW.QPushButton("Auswahl entfernen")
+        b.clicked.connect(lambda checked=False: self.remove_connection())
         lay.addWidget(b)
         lay.addWidget(QW.QLabel("<b>Lokale Verfeinerungen</b>"))
         self.ref_list = QW.QListWidget()
@@ -443,11 +466,25 @@ class MainWindow(QW.QMainWindow):
         m = mb.addMenu("&Randbedingungen")
         self._act(m, "Lager aus Auswahl …", self.assign_support, "Ctrl+L")
         self._act(m, "Kraft aus Auswahl …", self.assign_force, "Ctrl+K")
+        self._act(m, "Moment aus Auswahl …", self.assign_moment, "Ctrl+Shift+M")
+        self._act(m, "Sonderlager aus Auswahl (Normal / Zylinder / Feder) …", self.assign_special_support,
+                  "Ctrl+Shift+L")
         self._act(m, "Letzte entfernen", self.undo_bc)
         self._act(m, "Alle entfernen", self.clear_bc)
 
+        m = mb.addMenu("&Verbindungen")
+        self._act(m, "Kontakt: Fläche A (Slave) aus Auswahl merken", self.contact_pick_a)
+        self._act(m, "Kontakt: Fläche B (Master) aus Auswahl, Kontakt anlegen …", self.contact_pick_b)
+        self._act(m, "Kontakte zwischen Körpern automatisch …", self.contact_auto)
+        m.addSeparator()
+        self._act(m, "Schraube: Kopfauflage aus Auswahl merken", self.bolt_pick_head)
+        self._act(m, "Schraube: Mutterauflage aus Auswahl, Schraube anlegen …", self.bolt_pick_nut)
+        m.addSeparator()
+        self._act(m, "Alle Kontakte und Schrauben entfernen", self.clear_connections)
+
         m = mb.addMenu("&Material")
         self._act(m, "Materialdatenbank …", self.material_dialog, "Ctrl+T")
+        self._act(m, "Nichtlineares Material (Plastizität) …", self.nonlinear_dialog)
 
         m = mb.addMenu("&Berechnen")
         self._act(m, "Statische Berechnung", self.run_static, "F5")
@@ -458,6 +495,7 @@ class MainWindow(QW.QMainWindow):
         self._act(m, "Schnittmodus wechseln", self.next_cut, "C")
         self._act(m, "Feld wechseln", self.next_field, "F")
         self._act(m, "Überhöhung ändern …", self.set_scale)
+        self._act(m, "Farbskala (Grenzen / Farbverlauf) …", self.scale_dialog, "Ctrl+G")
         self._act(m, "Bild speichern (PNG) …", self.save_screenshot)
 
     def _build_toolbar(self):
@@ -473,13 +511,21 @@ class MainWindow(QW.QMainWindow):
         self.def_chk = QW.QCheckBox(" verformt ")
         self.def_chk.setChecked(True)
         tb.addWidget(self.def_chk)
+        tb.addWidget(QW.QLabel("   Farbe: "))
+        self.cmap_box = QW.QComboBox()
+        self.cmap_box.addItems(["Standard"] + CMAPS)
+        tb.addWidget(self.cmap_box)
+        self.scale_btn = QW.QPushButton("Skala …")
+        self.scale_btn.clicked.connect(lambda checked=False: self.scale_dialog())
+        tb.addWidget(self.scale_btn)
+        self.cmap_box.currentIndexChanged.connect(self.on_cmap_box)
         self.field_box.currentIndexChanged.connect(self.on_field_box)
         self.cut_box.currentIndexChanged.connect(self.on_cut_box)
         self.def_chk.toggled.connect(self.on_def_toggle)
         self.set_toolbar_enabled(False)
 
     def set_toolbar_enabled(self, on):
-        for w in (self.field_box, self.cut_box, self.def_chk):
+        for w in (self.field_box, self.cut_box, self.def_chk, self.cmap_box, self.scale_btn):
             w.setEnabled(on)
 
     def sync_toolbar(self):
@@ -489,12 +535,18 @@ class MainWindow(QW.QMainWindow):
         self.field_box.setCurrentIndex(self.field_i)
         self.cut_box.setCurrentIndex(self.cut_i)
         self.def_chk.setChecked(self.show_deformed)
+        self.cmap_box.setCurrentIndex(0 if self.cmap_name is None else 1 + CMAPS.index(self.cmap_name))
         self._tb_block = False
         self.set_toolbar_enabled(True)
 
     def on_field_box(self, i):
         if not self._tb_block and self.view == "result" and 0 <= i < len(self.fields):
             self.field_i = i
+            self.draw_result()
+
+    def on_cmap_box(self, i):
+        if not self._tb_block and self.view == "result":
+            self.cmap_name = None if i == 0 else CMAPS[i - 1]
             self.draw_result()
 
     def on_cut_box(self, i):
@@ -523,6 +575,8 @@ class MainWindow(QW.QMainWindow):
         m.addSeparator()
         m.addAction("Lager aus Auswahl …", self.assign_support)
         m.addAction("Kraft aus Auswahl …", self.assign_force)
+        m.addAction("Moment aus Auswahl …", self.assign_moment)
+        m.addAction("Sonderlager aus Auswahl …", self.assign_special_support)
         m.addAction("Netz lokal verfeinern (aus Auswahl) …", self.refine_from_selection)
         m.addSeparator()
         m.addAction("Netzparameter …", self.mesh_params)
@@ -534,6 +588,7 @@ class MainWindow(QW.QMainWindow):
             m.addSeparator()
             m.addAction("Schnittmodus wechseln", self.next_cut)
             m.addAction("Feld wechseln", self.next_field)
+            m.addAction("Farbskala …", self.scale_dialog)
             m.addAction("Zurück zur Setup-Ansicht", self.back_to_setup)
         m.exec(QG.QCursor.pos())
 
@@ -582,7 +637,8 @@ class MainWindow(QW.QMainWindow):
     # ------------------------------------------------------- Material
     def apply_material(self, name, quiet=False):
         v = self.db[name]
-        self.setup["material"] = dict(name=name, E=v["E"], nu=v["nu"], rp=v.get("rp"), rho=v.get("rho"))
+        self.setup["material"] = dict(name=name, E=v["E"], nu=v["nu"], rp=v.get("rp"), rho=v.get("rho"),
+                                      et=v.get("et"), curve=v.get("curve"))
         if self.fem is not None:
             self.fem.set_material(v["E"], v["nu"])
         self.res = None
@@ -711,7 +767,7 @@ class MainWindow(QW.QMainWindow):
                 nodes, tets, info = core.mesh_body(
                     g["file"], m.get("h"), m.get("order", 2), core.UNITS[g["unit"]],
                     m.get("hmin"), m.get("curv", 12.0), m.get("refinements") or None)
-                new = core.MeshModel(nodes, tets)
+                new = core.MeshModel(nodes, tets, info.get("body"))
                 dropped = 0
                 if old is not None:                      # Lager/Lasten auf das neue Netz uebertragen
                     for key in ("supports", "loads"):
@@ -724,6 +780,18 @@ class MainWindow(QW.QMainWindow):
                             else:
                                 dropped += 1
                         self.setup[key] = keep
+                    for key in ("contacts", "bolts"):
+                        keep = []
+                        for it in self.setup[key]:
+                            t = self._transfer_spec(it, old, new)
+                            if t is None:
+                                dropped += 1
+                            else:
+                                keep.append(t)
+                        self.setup[key] = keep
+                    ds = self.setup["analysis"]["topopt"].get("disp_sel")
+                    if ds:
+                        self.setup["analysis"]["topopt"]["disp_sel"] = self._transfer_spec(ds, old, new)
         except FemError as e:
             return self.error(e)
         except Exception as e:
@@ -739,6 +807,28 @@ class MainWindow(QW.QMainWindow):
         if len(tets) > 60000:
             msg += " | WARNUNG: sehr großes Netz"
         self.log(msg)
+
+    def _transfer_spec(self, obj, old, new):
+        """Knoten-ids in Kontakt-/Schraubenangaben auf das neue Netz uebertragen (None = nicht moeglich)."""
+        if not isinstance(obj, dict):
+            return obj
+        out = {}
+        for k, v in obj.items():
+            if k == "points":
+                continue
+            if k == "ids":
+                ids = core.transfer_ids(old, new, v)
+                if not len(ids):
+                    return None
+                out[k] = ids
+            elif isinstance(v, dict):
+                r = self._transfer_spec(v, old, new)
+                if r is None:
+                    return None
+                out[k] = r
+            else:
+                out[k] = v
+        return out
 
     # --------------------------------------------------------- Anzeige
     def show_body(self, reset=False):
@@ -766,19 +856,43 @@ class MainWindow(QW.QMainWindow):
         m = self.model
         diag = m.diag
         for i, s in enumerate(self.setup["supports"]):
-            col = ("dodgerblue" if np.any(s["values"] != 0) else "red" if s["mask"].all() else "orange")
+            kind = s.get("kind", "fixed")
+            if kind != "fixed":
+                col = {"normal": "cyan", "cylindrical": "purple", "spring": "gold"}.get(kind, "white")
+            else:
+                col = ("dodgerblue" if np.any(s["values"] != 0) else "red" if s["mask"].all() else "orange")
             self.plotter.add_points(m.nodes[s["ids"]], color=col, point_size=9,
                                     render_points_as_spheres=True, name=f"sup{i}", reset_camera=False)
             self._marker_names.append(f"sup{i}")
         for i, ld in enumerate(self.setup["loads"]):
             f = ld["force"]
-            if not np.any(f):
-                continue
-            d = f / np.linalg.norm(f)
             c = m.nodes[ld["ids"]].mean(0)
-            self.plotter.add_arrows(c - d * 0.15 * diag, d * 0.15 * diag, color="green",
-                                    name=f"load{i}", mag=1.0)
-            self._marker_names.append(f"load{i}")
+            if np.any(f):
+                d = f / np.linalg.norm(f)
+                self.plotter.add_arrows(c - d * 0.15 * diag, d * 0.15 * diag, color="green",
+                                        name=f"load{i}", mag=1.0)
+                self._marker_names.append(f"load{i}")
+            mo = ld.get("moment")
+            if mo is not None and np.any(mo):
+                d = np.asarray(mo, float) / np.linalg.norm(mo)
+                self.plotter.add_arrows(c, d * 0.2 * diag, color="magenta", name=f"mom{i}", mag=1.0)
+                self._marker_names.append(f"mom{i}")
+        for i, cn in enumerate(self.setup["contacts"]):
+            for role, col in (("slave", "lime"), ("master", "deeppink")):
+                sp_ = cn.get(role)
+                if isinstance(sp_, dict) and sp_.get("ids") is not None:
+                    nm = f"con{i}{role}"
+                    self.plotter.add_points(m.nodes[sp_["ids"]], color=col, point_size=6,
+                                            render_points_as_spheres=True, name=nm, reset_camera=False)
+                    self._marker_names.append(nm)
+        for i, b in enumerate(self.setup["bolts"]):
+            for role, col in (("head", "black"), ("nut", "saddlebrown")):
+                sp_ = b.get(role)
+                if isinstance(sp_, dict) and sp_.get("ids") is not None:
+                    nm = f"bolt{i}{role}"
+                    self.plotter.add_points(m.nodes[sp_["ids"]], color=col, point_size=9,
+                                            render_points_as_spheres=True, name=nm, reset_camera=False)
+                    self._marker_names.append(nm)
         for i, r in enumerate(self.setup["mesh"]["refinements"]):
             lo, hi = r["lo"], r["hi"]
             self.plotter.add_mesh(pv.Box(bounds=(lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])),
@@ -803,11 +917,37 @@ class MainWindow(QW.QMainWindow):
     def refresh_lists(self):
         self.bc_list.clear()
         for s in self.setup["supports"]:
-            self.bc_list.addItem(f"Lager {''.join(c for c, b in zip('XYZ', s['mask']) if b)} "
-                                 f"({len(s['ids'])} Knoten)")
+            kind = s.get("kind", "fixed")
+            if kind == "fixed":
+                txt = f"Lager {''.join(c for c, b in zip('XYZ', s['mask']) if b)}"
+            elif kind == "normal":
+                txt = "Normalenlager"
+            elif kind == "cylindrical":
+                lk = s.get("lock") or {}
+                txt = "Zylinderlager (" + ", ".join(n for n, k in (("radial", "radial"), ("tangential", "tangential"),
+                                                                     ("axial", "axial")) if lk.get(k, k == "radial")) + ")"
+            else:
+                txt = f"Feder {s.get('stiffness', 0):g} N/mm ({s.get('direction', 'z')})"
+            self.bc_list.addItem(f"{txt} ({len(s['ids'])} Knoten)")
         for ld in self.setup["loads"]:
             f = ld["force"]
-            self.bc_list.addItem(f"Kraft ({f[0]:g}, {f[1]:g}, {f[2]:g}) N ({len(ld['ids'])} Knoten)")
+            mo = ld.get("moment")
+            txt = f"Kraft ({f[0]:g}, {f[1]:g}, {f[2]:g}) N" if np.any(f) or mo is None else ""
+            if mo is not None and np.any(mo):
+                txt += (" + " if txt else "") + f"Moment ({mo[0]:g}, {mo[1]:g}, {mo[2]:g}) Nmm"
+            self.bc_list.addItem(f"{txt} ({len(ld['ids'])} Knoten)")
+        self.conn_list.clear()
+        for c in self.setup["contacts"]:
+            if c.get("auto"):
+                a = c["auto"]
+                self.conn_list.addItem(f"Kontakt automatisch zwischen Körpern: {a.get('type', 'tied')}")
+            else:
+                t = c.get("type", "tied")
+                self.conn_list.addItem(f"Kontakt '{c.get('name', '')}': {self.CT_NAMES.get(t, t)}"
+                                       + (f", μ={c.get('mu', 0):g}" if t == "friction" else ""))
+        for b in self.setup["bolts"]:
+            self.conn_list.addItem(f"Schraube '{b.get('name', '')}': d={b['diameter']:g} mm, "
+                                   f"Vorspannung {b.get('preload', 0):g} N")
         self.ref_list.clear()
         for r in self.setup["mesh"]["refinements"]:
             self.ref_list.addItem(f"h = {r['size']:g} mm, Übergang {r['trans']:g} mm, "
@@ -1092,6 +1232,262 @@ class MainWindow(QW.QMainWindow):
         self.setup["loads"].append(dict(ids=self.sel_ids(), force=f))
         self._after_bc_change()
 
+    def assign_moment(self):
+        if not self.need_model(selection=True):
+            return
+        vals = FormDialog.ask(
+            self, "Moment vorgeben",
+            [("mx", "Mx [N·mm]", "float", 0.0, dict(decimals=3)),
+             ("my", "My [N·mm]", "float", 0.0, dict(decimals=3)),
+             ("mz", "Mz [N·mm]", "float", 10000.0, dict(decimals=3))],
+            info=f"Reines Moment (Vektor, Rechte-Hand-Regel) um den Schwerpunkt der {int(self.sel.sum())} "
+                 "markierten Knoten, als resultierungsfreie Knotenkräfte aufgebracht. Die Auswahl muss "
+                 "ausgedehnt sein (Fläche), nicht nur eine Knotenreihe auf der Momentenachse.")
+        if vals is None:
+            return
+        mo = np.array([vals["mx"], vals["my"], vals["mz"]])
+        if not mo.any():
+            return self.error("Das Moment ist null.")
+        ids = self.sel_ids()
+        try:
+            core.moment_forces(self.model, ids, mo)
+        except FemError as e:
+            return self.error(e)
+        self.setup["loads"].append(dict(ids=ids, force=np.zeros(3), moment=mo))
+        self._after_bc_change()
+
+    def assign_special_support(self):
+        if not self.need_model(selection=True):
+            return
+        vals = FormDialog.ask(
+            self, "Sonderlager",
+            [("kind", "Art", "choice", 0, dict(items=["Normalenlager (Normale gesperrt)",
+                                                      "Zylinderlager (Bohrung)", "Federlager"])),
+             ("nval", "Normalenlager: Verschiebung in Normalenrichtung [mm]", "float", 0.0, dict(decimals=4)),
+             ("axis", "Zylinder: Achse", "choice", 2, dict(items=["x", "y", "z"])),
+             ("lr", "Zylinder: radial gesperrt", "bool", True),
+             ("lt", "Zylinder: tangential gesperrt", "bool", False),
+             ("la", "Zylinder: axial gesperrt", "bool", False),
+             ("k", "Feder: Gesamtsteifigkeit [N/mm]", "float", 1000.0, dict(min=1e-9, decimals=3)),
+             ("dir", "Feder: Richtung", "choice", 2, dict(items=["x", "y", "z", "Flächennormale"]))],
+            info=f"Sonderlager auf {int(self.sel.sum())} Knoten. Normalenlager: für die Normale zählen nur "
+                 "vollständig markierte Oberflächendreiecke (also 'Fläche' wählen); gleitet in der Ebene. "
+                 "Zylinderlager: Mittelpunkt wird aus den Knoten bestimmt (Bohrungsrand mit 'Kantenzug' "
+                 "wählen). Feder: Gesamtsteifigkeit, flächengewichtet verteilt, gegen starre Umgebung.")
+        if vals is None:
+            return
+        ids = self.sel_ids()
+        base = dict(ids=ids, mask=np.zeros(3, bool), values=np.zeros(3))
+        k = vals["kind"]
+        if k == 0:
+            sup = dict(base, kind="normal", value=vals["nval"])
+        elif k == 1:
+            lock = dict(radial=vals["lr"], tangential=vals["lt"], axial=vals["la"])
+            if not any(lock.values()):
+                return self.error("Mindestens eine Richtung muss gesperrt sein.")
+            ax = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]][vals["axis"]]
+            sup = dict(base, kind="cylindrical", axis=ax, lock=lock)
+        else:
+            sup = dict(base, kind="spring", stiffness=vals["k"],
+                       direction=["x", "y", "z", "normal"][vals["dir"]])
+        sup["name"] = {"normal": "Normalenlager", "cylindrical": "Zylinderlager", "spring": "Federlager"}[sup["kind"]]
+        self.setup["supports"].append(sup)
+        self._after_bc_change()
+
+    # ------------------------------------------------- Kontakte / Schrauben
+    CT_NAMES = {"tied": "verbunden", "frictionless": "reibungsfrei", "friction": "Reibung"}
+
+    def contact_pick_a(self):
+        if not self.need_model(selection=True):
+            return
+        self._pend["contact_a"] = self.sel_ids().copy()
+        self.sel[:] = False
+        self.update_sel_actor()
+        self.log(f"Kontaktfläche A (Slave) gemerkt: {len(self._pend['contact_a'])} Knoten. "
+                 "Jetzt Fläche B markieren und 'Fläche B aus Auswahl' wählen.")
+
+    def contact_pick_b(self):
+        if "contact_a" not in self._pend:
+            return self.info("Zuerst Fläche A markieren und 'Fläche A (Slave) aus Auswahl merken' wählen.")
+        if not self.need_model(selection=True):
+            return
+        vals = FormDialog.ask(
+            self, "Kontakt anlegen",
+            [("type", "Kontaktart", "choice", 1, dict(items=["Verbunden (Klebung / Schweißnaht)",
+                                                             "Reibungsfrei (Abheben, kein Eindringen)",
+                                                             "Reibung (Coulomb)"])),
+             ("mu", "Reibwert μ", "float", 0.2, dict(min=0, max=5, decimals=3)),
+             ("tol", "Suchabstand [mm]", "optfloat", None, dict(default=0.1, auto="automatisch (1 % Diagonale)")),
+             ("pen", "Penalty-Faktor", "optfloat", None, dict(default=100.0, auto="Standard", min=1e-3)),
+             ("name", "Name", "text", f"Kontakt {len(self.setup['contacts']) + 1}")],
+            info="Fläche A = Slave (Knoten), Fläche B = Master (Dreiecke); idealerweise die feiner vernetzte "
+                 "Seite als A. Beide müssen sich innerhalb des Suchabstands gegenüberliegen. Bei 'Reibungsfrei' "
+                 "und 'Reibung' wird nichtlinear gerechnet (Laststufen unter Material > Nichtlineares Material).")
+        if vals is None:
+            return
+        typ = ["tied", "frictionless", "friction"][vals["type"]]
+        spec = dict(name=vals["name"], type=typ, slave=dict(ids=self._pend.pop("contact_a")),
+                    master=dict(ids=self.sel_ids().copy()))
+        if typ == "friction":
+            spec["mu"] = vals["mu"]
+        if vals["tol"] is not None:
+            spec["tol"] = vals["tol"]
+        if vals["pen"] is not None:
+            spec["penalty"] = vals["pen"]
+        self.setup["contacts"].append(spec)
+        self._after_conn_change()
+
+    def contact_auto(self):
+        if not self.need_model():
+            return
+        if self.model.nbodies < 2:
+            return self.info("Das Modell besteht nur aus einem Körper. Für Baugruppen eine STEP-Datei mit "
+                             "mehreren Körpern öffnen (jeder Körper wird getrennt vernetzt).")
+        vals = FormDialog.ask(
+            self, "Kontakte zwischen Körpern automatisch",
+            [("type", "Kontaktart", "choice", 0, dict(items=["Verbunden", "Reibungsfrei", "Reibung (Coulomb)"])),
+             ("mu", "Reibwert μ", "float", 0.2, dict(min=0, max=5, decimals=3)),
+             ("tol", "Suchabstand [mm]", "optfloat", None, dict(default=0.1, auto="automatisch (1 % Diagonale)"))],
+            info=f"Erkennt Kontaktflächen zwischen allen {self.model.nbodies} Körpern (Abstand ≤ Suchabstand).")
+        if vals is None:
+            return
+        a = dict(type=["tied", "frictionless", "friction"][vals["type"]], mu=vals["mu"] if vals["type"] == 2 else 0.0)
+        if vals["tol"] is not None:
+            a["tol"] = vals["tol"]
+        self.setup["contacts"].append(dict(auto=a, name="Automatisch"))
+        self._after_conn_change()
+
+    def bolt_pick_head(self):
+        if not self.need_model(selection=True):
+            return
+        self._pend["bolt_head"] = self.sel_ids().copy()
+        self.sel[:] = False
+        self.update_sel_actor()
+        self.log(f"Schraubenkopf-Auflage gemerkt: {len(self._pend['bolt_head'])} Knoten. "
+                 "Jetzt die Mutterauflage markieren und 'Mutterauflage aus Auswahl' wählen.")
+
+    def bolt_pick_nut(self):
+        if "bolt_head" not in self._pend:
+            return self.info("Zuerst die Kopfauflage markieren und 'Kopfauflage aus Auswahl merken' wählen.")
+        if not self.need_model(selection=True):
+            return
+        E = self.setup["material"]["E"]
+        vals = FormDialog.ask(
+            self, "Schraube anlegen",
+            [("d", "Schaftdurchmesser [mm]", "float", 8.0, dict(min=0.1, decimals=3)),
+             ("pre", "Vorspannkraft [N]", "float", 0.0, dict(min=0, decimals=1)),
+             ("len", "Klemmlänge [mm]", "optfloat", None, dict(default=20.0, auto="aus Geometrie (Abstand Kopf/Mutter)")),
+             ("E", "E-Modul Schraube [MPa]", "float", 210000.0 if E < 1e6 else E, dict(min=1, decimals=0)),
+             ("name", "Name", "text", f"Schraube {len(self.setup['bolts']) + 1}")],
+            info="Die Schraube wird als Balken zwischen dem Schwerpunkt der Kopf- und der Mutterauflage "
+                 "modelliert und starr an die markierten Knoten angebunden. Vorspannung wirkt als "
+                 "Anzugsverkürzung (Ergebnis: Schraubenkraft im Protokoll).")
+        if vals is None:
+            return
+        spec = dict(name=vals["name"], head=dict(ids=self._pend.pop("bolt_head")),
+                    nut=dict(ids=self.sel_ids().copy()), diameter=vals["d"], preload=vals["pre"], E=vals["E"])
+        if vals["len"] is not None:
+            spec["length"] = vals["len"]
+        self.setup["bolts"].append(spec)
+        self._after_conn_change()
+
+    def _after_conn_change(self):
+        self.res = None
+        self.sel[:] = False
+        self.update_sel_actor()
+        self.redraw_markers()
+        self.refresh_lists()
+
+    def remove_connection(self):
+        row = self.conn_list.currentRow()
+        nc = len(self.setup["contacts"])
+        if 0 <= row < nc:
+            del self.setup["contacts"][row]
+        elif nc <= row < nc + len(self.setup["bolts"]):
+            del self.setup["bolts"][row - nc]
+        else:
+            return
+        self._after_conn_change()
+
+    def clear_connections(self):
+        self.setup["contacts"].clear()
+        self.setup["bolts"].clear()
+        if self.model is not None:
+            self._after_conn_change()
+
+    # ------------------------------------------------- Nichtlineares Material
+    def nonlinear_dialog(self):
+        m = self.setup["material"]
+        nl = self.setup["analysis"]["nonlinear"]
+        E = m["E"]
+        cur = ""
+        if m.get("curve"):
+            cur = "; ".join(f"{a:g}:{b:g}" for a, b in m["curve"])
+        vals = FormDialog.ask(
+            self, "Nichtlineares Material / Löser",
+            [("pl", "Plastizität (von Mises) berücksichtigen", "bool", bool(nl.get("plasticity"))),
+             ("rp", "Streckgrenze Rp [MPa]", "float", m.get("rp") or 235.0, dict(min=1e-6, decimals=2)),
+             ("et", "Tangentenmodul Et [MPa] (bilinear)", "optfloat", m.get("et"),
+              dict(default=E / 100.0, auto=f"E/100 = {E / 100:.0f}", min=0.0, decimals=1)),
+             ("curve", "Fließkurve (überschreibt bilinear): plastische Dehnung:Spannung; …", "text", cur),
+             ("steps", "Laststufen", "int", nl.get("steps", 10), dict(min=1, max=1000)),
+             ("tol", "Konvergenztoleranz", "float", nl.get("tol", 1e-6), dict(min=1e-12, max=1e-2, decimals=9)),
+             ("maxit", "Max. Newton-Iterationen je Stufe", "int", nl.get("maxit", 40), dict(min=5, max=1000))],
+            info="Kleine Verzerrungen, isotrope Verfestigung. Beispiel Fließkurve: 0:235; 0.02:300; 0.10:380 "
+                 "(Spannung über plastischer Dehnung, Entfestigung nicht erlaubt). Laststufen/Toleranz gelten "
+                 "auch für Kontakte mit Reibung. Topologieoptimierung ist mit Plastizität nicht kombinierbar.")
+        if vals is None:
+            return
+        curve = None
+        txt = vals["curve"].strip()
+        if txt:
+            try:
+                curve = [[float(a) for a in part.split(":")] for part in txt.replace(",", ".").split(";") if part.strip()]
+                if any(len(c) != 2 for c in curve):
+                    raise ValueError
+            except ValueError:
+                return self.error("Fließkurve nicht lesbar. Format: 0:235; 0.02:300")
+        m.update(rp=vals["rp"], et=vals["et"], curve=curve)
+        nl.update(plasticity=vals["pl"], steps=vals["steps"], tol=vals["tol"], maxit=vals["maxit"])
+        self.res = None
+        self.log("Nichtlineares Material: " + ("Plastizität an" if vals["pl"] else "Plastizität aus")
+                 + f", {vals['steps']} Laststufen")
+
+    # ------------------------------------------------- Farbskala
+    def scale_dialog(self):
+        if self.view != "result":
+            return self.info("Nur in der Ergebnisansicht (nach der Berechnung).")
+        field = self.fields[self.field_i]
+        lo, hi = self._auto_clim
+        cur = self.clims.get(field) or self.clims.get("*") or (None, None)
+        idx = 0 if self.cmap_name is None else 1 + CMAPS.index(self.cmap_name)
+        vals = FormDialog.ask(
+            self, f"Farbskala – {field}",
+            [("lo", "Minimum", "optfloat", cur[0], dict(default=lo, auto=f"automatisch ({lo:.4g})",
+                                                         min=-1e12, decimals=6)),
+             ("hi", "Maximum", "optfloat", cur[1], dict(default=hi, auto=f"automatisch ({hi:.4g})",
+                                                         min=-1e12, decimals=6)),
+             ("cmap", "Farbverlauf", "choice", idx, dict(items=["Standard (je Feld)"] + CMAPS)),
+             ("rev", "Farbverlauf umkehren", "bool", self.cmap_rev),
+             ("ncol", "Farbstufen (0 = stufenlos)", "int", self.n_colors, dict(min=0, max=64)),
+             ("allf", "Grenzen für alle Felder übernehmen", "bool", "*" in self.clims)],
+            info="Werte außerhalb der Grenzen werden in der Randfarbe dargestellt. Ein Feld 'automatisch' "
+                 "lassen, um die tatsächliche Skala zu verwenden.")
+        if vals is None:
+            return
+        a, b = vals["lo"], vals["hi"]
+        if a is not None and b is not None and a >= b:
+            return self.error("Minimum muss kleiner als Maximum sein.")
+        key = "*" if vals["allf"] else field
+        self.clims.pop("*", None)
+        self.clims.pop(field, None)
+        if a is not None or b is not None:
+            self.clims[key] = (a, b)
+        self.cmap_name = None if vals["cmap"] == 0 else CMAPS[vals["cmap"] - 1]
+        self.cmap_rev = vals["rev"]
+        self.n_colors = vals["ncol"]
+        self.draw_result()
+
     def _bc_items(self):
         return [("supports", i) for i in range(len(self.setup["supports"]))] + \
                [("loads", i) for i in range(len(self.setup["loads"]))]
@@ -1190,6 +1586,22 @@ class MainWindow(QW.QMainWindow):
               dict(default=rm, auto=f"automatisch ({rm:.3g} mm)")),
              ("penal", "Penalisierung p", "float", a["penal"], dict(min=1, max=6, decimals=1)),
              ("maxit", "Max. Iterationen", "int", a["maxit"], dict(min=1, max=1000)),
+             ("obj", "Ziel", "choice", ["compliance", "volume_compliance", "volume_disp"].index(
+                 a.get("objective", "compliance")),
+              dict(items=["Steifigkeit maximieren bei festem Volumenanteil",
+                          "Volumen minimieren bei Mindeststeifigkeit",
+                          "Volumen minimieren bei Verschiebungsgrenze (Auswahl = Messknoten)"])),
+             ("pct", "Mindeststeifigkeit [% der Vollstruktur]", "float", a.get("stiffness_pct", 50.0),
+              dict(min=1, max=100, decimals=1)),
+             ("dlim", "Verschiebungsgrenze [mm]", "float", a.get("disp_limit") or 1.0, dict(min=1e-9, decimals=5)),
+             ("ddir", "Verschiebungsrichtung", "choice",
+              "xyz".index(str(a.get("disp_dir", "z")).lower()), dict(items=["x", "y", "z"])),
+             ("sx", "Symmetrie: Spiegelebene x (Bauteilmitte)", "bool", bool(a.get("symmetry", {}).get("x"))),
+             ("sy", "Symmetrie: Spiegelebene y (Bauteilmitte)", "bool", bool(a.get("symmetry", {}).get("y"))),
+             ("sz", "Symmetrie: Spiegelebene z (Bauteilmitte)", "bool", bool(a.get("symmetry", {}).get("z"))),
+             ("ext", "Extrusion (Profil konstant in Richtung)", "choice",
+              ["keine", "x", "y", "z"].index(a.get("extrusion") or "keine"),
+              dict(items=["keine", "x", "y", "z"])),
              ("live", "Anzeige während der Optimierung", "choice", int(a.get("live", 0)),
               dict(items=["Spannung (von Mises)", "Verschiebung", "Dichte"])),
              ("thr", "Elemente anzeigen ab Dichte", "float", a.get("img_thr", 0.3),
@@ -1198,7 +1610,10 @@ class MainWindow(QW.QMainWindow):
              ("folder", "Ordner", "folder", a.get("save_dir") or ""),
              ("every", "Speichern alle n Iterationen", "int", a.get("save_every", 5), dict(min=1, max=1000)),
              ("vtk", "zusätzlich VTK-Dateien (Spannung, Verschiebung, Dichte)", "bool", a.get("save_vtk", True))],
-            info="Minimiert die Nachgiebigkeit bei vorgegebenem Volumen (SIMP). Elemente an Lagern und "
+            info="SIMP-Topologieoptimierung mit wählbarem Ziel. Bei 'Verschiebungsgrenze' vorher die Messknoten "
+                 "markieren. Symmetrie/Extrusion erzwingen gespiegelte bzw. in einer Richtung konstante "
+                 "Dichte (Netz sollte dazu symmetrisch sein). Nicht kombinierbar mit Reibkontakt, Plastizität "
+                 "und Vorspannung. Elemente an Lagern und "
                  "Lasten bleiben erhalten. Beim Speichern entstehen PNG-Bilder der gewählten Anzeige, "
                  "optional VTK-Dateien und verlauf.csv. Abbruch über den Fortschrittsdialog möglich.")
         if vals is None:
@@ -1206,6 +1621,17 @@ class MainWindow(QW.QMainWindow):
         folder = vals["folder"].strip()
         if vals["save"] and not folder:
             return self.error("Zum Speichern bitte einen Ordner angeben.")
+        obj = ["compliance", "volume_compliance", "volume_disp"][vals["obj"]]
+        if obj == "volume_disp":
+            if self.sel is None or not self.sel.any():
+                return self.error("Für die Verschiebungsgrenze zuerst die Messknoten markieren.")
+            a["disp_sel"] = dict(ids=self.sel_ids().copy())
+            a["disp_limit"] = vals["dlim"]
+            a["disp_dir"] = "xyz"[vals["ddir"]]
+        a["objective"] = obj
+        a["stiffness_pct"] = vals["pct"]
+        a["symmetry"] = dict(x=vals["sx"], y=vals["sy"], z=vals["sz"], pos=dict(x=None, y=None, z=None))
+        a["extrusion"] = None if vals["ext"] == 0 else "xyz"[vals["ext"] - 1]
         a.update(volfrac=vals["volfrac"], rmin=vals["rmin"], penal=vals["penal"], maxit=vals["maxit"],
                  live=vals["live"], img_thr=vals["thr"], save_dir=folder if vals["save"] else None,
                  save_every=vals["every"], save_vtk=vals["vtk"])
@@ -1319,12 +1745,19 @@ class MainWindow(QW.QMainWindow):
         for k, nm in enumerate("xyz"):
             g.point_data[f"u{nm} [mm]"] = u[:, k]
         g.point_data["von Mises [MPa]"] = r["vm"]
+        extra = []
+        if r.get("eps_p") is not None:
+            g.point_data["plastische Dehnung [-]"] = r["eps_p"]
+            extra.append("plastische Dehnung [-]")
+        if r.get("contact") is not None:
+            g.point_data["Kontaktkraft [N]"] = r["contact"]
+            extra.append("Kontaktkraft [N]")
         if r["rho"] is not None:
             g.cell_data["Dichte"] = r["rho"]
         um = umag[m.corner_ids].max()
         self.scale = 0.08 * m.diag / um if um > 0 else 1.0
         self.rmesh_src = g
-        self.fields = (["von Mises [MPa]", "u [mm]", "ux [mm]", "uy [mm]", "uz [mm]"]
+        self.fields = (["von Mises [MPa]", "u [mm]", "ux [mm]", "uy [mm]", "uz [mm]"] + extra
                        + (["Dichte"] if r["rho"] is not None else []))
         self.field_i = self.fields.index(prefer) if prefer in self.fields else 0
         self.cut_i = 0
@@ -1372,7 +1805,19 @@ class MainWindow(QW.QMainWindow):
             base = mesh
         if base.n_cells == 0:
             return self.log("Leere Auswahl (Dichte-Schwelle zu hoch).")
+        self._auto_clim = (float(clim[0]), float(clim[1]))
+        lim = self.clims.get(field) or self.clims.get("*")
+        if lim:
+            a = clim[0] if lim[0] is None else lim[0]
+            b = clim[1] if lim[1] is None else lim[1]
+            clim = (a, b if b > a else a + 1e-12)
+        if self.cmap_name:
+            cmap = self.cmap_name
+        if self.cmap_rev:
+            cmap = cmap[:-2] if cmap.endswith("_r") else cmap + "_r"
         kw = dict(scalars=field, cmap=cmap, clim=clim, name="result", scalar_bar_args=dict(title=field))
+        if self.n_colors > 0:
+            kw["n_colors"] = self.n_colors
         if cut == "keine":
             pl.add_mesh(base, **kw)
             if field == "Dichte":
@@ -1478,6 +1923,9 @@ class MainWindow(QW.QMainWindow):
                 for key in ("supports", "loads"):
                     for it in setup[key]:
                         it["ids"] = core.resolve_ids(model, it)
+                        if key == "supports" and it.get("kind", "fixed") != "fixed":
+                            it["mask"] = np.zeros(3, bool)
+                            it["values"] = np.zeros(3)
         except FemError as e:
             return self.error(e)
         except Exception as e:
@@ -1496,7 +1944,21 @@ class MainWindow(QW.QMainWindow):
         super().closeEvent(ev)
 
 
+def _redirect_output_if_windowless():
+    """Start ohne Konsole (pythonw / Desktop-Icon): Ausgaben und Fehler in ~/fem_gui.log schreiben."""
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            f = open(Path.home() / "fem_gui.log", "a", encoding="utf-8", buffering=1)
+        except OSError:
+            f = open(os.devnull, "w")
+        if sys.stdout is None:
+            sys.stdout = f
+        if sys.stderr is None:
+            sys.stderr = f
+
+
 def main():
+    _redirect_output_if_windowless()
     app = QW.QApplication(sys.argv)
     w = MainWindow()
     w.show()

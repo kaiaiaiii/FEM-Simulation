@@ -27,6 +27,26 @@ analysis.type       "static" oder "topopt" (Parameter in analysis.topopt; mit sa
                     Zwischenergebnisse je save_every Iterationen als VTK + verlauf.csv gespeichert)
 output.file         Ergebnisdatei (.vtk oder .vtu)
 
+Erweiterungen (Modul fem_advanced.py, wird automatisch benutzt)
+---------------------------------------------------------------
+supports[].kind     "fixed" (Standard) | "normal" (Normalenlager, optional "value" mm) |
+                    "cylindrical" ("axis":[x,y,z], "lock":{"radial":true,"tangential":false,
+                    "axial":false}, optional "center") | "spring" ("stiffness" N/mm gesamt,
+                    "direction": "x"|"y"|"z"|"normal")
+loads[].moment      [Mx,My,Mz] in N*mm, resultierungsfrei auf der Auswahl (zusaetzlich zu "force")
+contacts[]          {"type": "tied"|"frictionless"|"friction", "mu": 0.2, "slave": <Auswahl>,
+                    "master": <Auswahl>, "tol": mm, "penalty": Faktor}  -  Auswahl = wie oben
+                    oder {"body": i}; automatisch zwischen allen Koerpern einer Baugruppe:
+                    {"auto": {"type": "friction", "mu": 0.2, "tol": 0.5}}
+bolts[]             {"head": <Auswahl>, "nut": <Auswahl>, "diameter": mm, "preload": N,
+                    "length": mm (optional), "E": MPa}   (Balkenmodell mit Vorspannung)
+material            zusaetzlich "et" (Tangentenmodul, bilinear) oder "curve": [[eps_p, sigma], ...]
+analysis.nonlinear  {"plasticity": true, "steps": 10, "tol": 1e-6, "maxit": 40}
+analysis.topopt     "objective": "compliance" | "volume_compliance" ("stiffness_pct") |
+                    "volume_disp" ("disp_limit" mm, "disp_dir", "disp_sel": <Auswahl>);
+                    "symmetry": {"x": true, "y": false, "z": false, "pos": {"x": null, ...}},
+                    "extrusion": "x"|"y"|"z"|null
+
 Knotenauswahl einer Randbedingung (eine der Varianten):
   "ids" + "points"  von der GUI gespeichert (ids gelten fuer das mitgespeicherte Netz)
   "points"          Knotenkoordinaten (naechster Netzknoten)
@@ -353,12 +373,17 @@ def mesh_body(path, h=None, order=2, scale=1.0, hmin=None, curv=12.0, refinement
         lookup = np.full(int(ntags.max()) + 1, -1, dtype=np.int64)
         lookup[ntags.astype(np.int64)] = np.arange(len(ntags))
         etype, npe = (4, 4) if order == 1 else (11, 10)
-        etypes, _, enodes = gmsh.model.mesh.getElements(3)
-        if etype not in etypes:
+        parts, bodies = [], []
+        for bi, (_, vtag) in enumerate(gmsh.model.getEntities(3)):
+            et, _, en = gmsh.model.mesh.getElements(3, vtag)
+            if etype in et:
+                arr = lookup[np.asarray(en[list(et).index(etype)], dtype=np.int64).reshape(-1, npe)]
+                parts.append(arr)
+                bodies.append(np.full(len(arr), len(parts) - 1, np.int64))
+        if not parts:
             raise FemError("Kein Tetraedernetz in passender Ordnung erzeugt "
                            "(ist der Koerper geschlossen / enthaelt die Datei Tetraeder?).")
-        tets = np.asarray(enodes[list(etypes).index(etype)], dtype=np.int64)
-        tets = lookup[tets.reshape(-1, npe)]
+        tets, body = np.concatenate(parts), np.concatenate(bodies)
     finally:
         gmsh.finalize()
 
@@ -368,6 +393,7 @@ def mesh_body(path, h=None, order=2, scale=1.0, hmin=None, curv=12.0, refinement
     nodes, tets = coords[used] * scale, remap[tets]
     if order == 2:
         tets = to_vtk_order(nodes, tets)
+    info["body"] = body
     return nodes, tets, info
 
 
@@ -423,9 +449,9 @@ def elasticity_matrix(E, nu):
     return D
 
 
-def linear_solve(A, b):
+def linear_solve(A, b, sym=True):
     n = A.shape[0]
-    if n <= 60000:
+    if n <= 60000 or not sym:      # unsymmetrische Systeme (Reibung): direkter Loeser
         x = spla.spsolve(A.tocsc(), b)
     else:
         A = A.tocsr()
@@ -628,9 +654,12 @@ class FEM:
 class MeshModel:
     """Tet4/Tet10-Netz mit Randflaechen, Knotennormalen und Auswahlhilfen."""
 
-    def __init__(self, nodes, tets):
+    def __init__(self, nodes, tets, body=None):
         self.nodes = np.asarray(nodes, float)
         self.tets = np.asarray(tets, np.int64)
+        self.body = (np.zeros(len(self.tets), np.int64) if body is None
+                     else np.asarray(body, np.int64))
+        self.nbodies = int(self.body.max()) + 1 if len(self.body) else 1
         self.nn = len(self.nodes)
         self.order = 1 if self.tets.shape[1] == 4 else 2
         self.corner_ids = np.unique(self.tets[:, :4])
@@ -650,6 +679,8 @@ class MeshModel:
         _, idx, cnt = np.unique(np.sort(F, axis=1), axis=0, return_index=True, return_counts=True)
         sel = idx[cnt == 1]
         tri, opp = F[sel].copy(), opp[sel]
+        self.tri_tet = sel % len(t)
+        self.tri_body = self.body[self.tri_tet]
         P = self.nodes[tri]
         n = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
         flip = np.einsum("ij,ij->i", n, self.nodes[opp] - P.mean(1)) > 0
@@ -906,11 +937,17 @@ def default_setup():
         version=1,
         geometry=dict(file=None, unit="mm"),
         mesh=dict(h=None, hmin=None, curv=12.0, order=2, refinements=[], file=None),
-        material=dict(name=None, E=210000.0, nu=0.3, rp=None, rho=None),
-        supports=[], loads=[],
+        material=dict(name=None, E=210000.0, nu=0.3, rp=None, rho=None, et=None, curve=None),
+        supports=[], loads=[], contacts=[], bolts=[],
         analysis=dict(type="static",
+                      nonlinear=dict(plasticity=False, steps=10, tol=1e-6, maxit=40),
                       topopt=dict(volfrac=0.4, rmin=None, penal=3.0, maxit=60,
-                                  save_dir=None, save_every=5, save_vtk=True)),
+                                  save_dir=None, save_every=5, save_vtk=True,
+                                  objective="compliance", stiffness_pct=50.0,
+                                  disp_limit=None, disp_dir="z", disp_sel=None,
+                                  symmetry=dict(x=False, y=False, z=False,
+                                                pos=dict(x=None, y=None, z=None)),
+                                  extrusion=None)),
         output=dict(file=None))
 
 
@@ -935,10 +972,46 @@ def _rel(base_dir, p):
         return str(p)
 
 
+def _jsonable(obj, model):
+    """Rekursiv: NumPy -> Listen; Auswahl-Dicts (ids) bekommen zusaetzlich 'points'."""
+    if isinstance(obj, dict):
+        out = {k: _jsonable(v, model) for k, v in obj.items() if k not in ("points",)}
+        ids = obj.get("ids")
+        if ids is not None and model is not None and len(ids):
+            out["points"] = model.nodes[np.asarray(ids, np.int64)].tolist()
+        elif obj.get("points") is not None:
+            out["points"] = np.asarray(obj["points"]).tolist()
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v, model) for v in obj]
+    if hasattr(obj, "tolist"):
+        return obj.tolist()
+    return obj
+
+
+def _from_json(obj):
+    if isinstance(obj, dict):
+        out = {k: _from_json(v) for k, v in obj.items()}
+        if out.get("ids") is not None:
+            out["ids"] = np.asarray(out["ids"], np.int64)
+        if out.get("points") is not None:
+            out["points"] = np.asarray(out["points"], float).reshape(-1, 3)
+        return out
+    if isinstance(obj, list):
+        return [_from_json(v) for v in obj]
+    return obj
+
+
 def setup_to_dict(setup, model=None, base_dir=".", mesh_file=None):
     """JSON-faehige Kopie des Setups. ids/points werden aus dem Netz bestimmt."""
-    d = json.loads(json.dumps(
-        {k: v for k, v in setup.items() if k not in ("supports", "loads")}, default=float))
+    ds = (setup.get("analysis", {}).get("topopt") or {}).get("disp_sel")
+    base = {k: v for k, v in setup.items() if k not in ("supports", "loads", "contacts", "bolts", "analysis")}
+    an = json.loads(json.dumps({k: v for k, v in setup["analysis"].items() if k != "topopt"}, default=float))
+    tp = {k: v for k, v in setup["analysis"]["topopt"].items() if k != "disp_sel"}
+    d = json.loads(json.dumps(base, default=float))
+    an["topopt"] = json.loads(json.dumps(tp, default=float))
+    an["topopt"]["disp_sel"] = _jsonable(ds, model) if ds else None
+    d["analysis"] = an
     g = d["geometry"]
     if g.get("file"):
         g["file"] = _rel(base_dir, g["file"])
@@ -957,6 +1030,8 @@ def setup_to_dict(setup, model=None, base_dir=".", mesh_file=None):
                 e["points"] = np.asarray(it["points"]).tolist()
             out.append(e)
         d[key] = out
+    d["contacts"] = _jsonable(setup.get("contacts", []), model)
+    d["bolts"] = _jsonable(setup.get("bolts", []), model)
     return d
 
 
@@ -966,7 +1041,7 @@ def save_setup(setup, path, model=None, save_mesh=True):
     mesh_file = None
     if model is not None and save_mesh:
         mp = path.with_name(path.stem + ".mesh.npz")
-        np.savez_compressed(mp, nodes=model.nodes, tets=model.tets)
+        np.savez_compressed(mp, nodes=model.nodes, tets=model.tets, body=model.body)
         mesh_file = mp.name
     d = setup_to_dict(setup, model, path.parent, mesh_file)
     with open(path, "w", encoding="utf-8") as fh:
@@ -981,7 +1056,13 @@ def load_setup(path):
         raw = json.load(open(path, encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise FemError(f"Setup-Datei nicht lesbar: {e}")
-    setup = _merge(default_setup(), {k: v for k, v in raw.items() if k not in ("supports", "loads")})
+    setup = _merge(default_setup(), {k: v for k, v in raw.items()
+                                     if k not in ("supports", "loads", "contacts", "bolts")})
+    ds = setup["analysis"]["topopt"].get("disp_sel")
+    if ds:
+        setup["analysis"]["topopt"]["disp_sel"] = _from_json(ds)
+    setup["contacts"] = _from_json(raw.get("contacts", []))
+    setup["bolts"] = _from_json(raw.get("bolts", []))
     for key in ("supports", "loads"):
         items = []
         for it in raw.get(key, []):
@@ -994,8 +1075,11 @@ def load_setup(path):
                 it["mask"] = np.asarray(it.get("mask", [True, True, True]), bool)
                 it["values"] = np.asarray(it.get("values", [0.0, 0.0, 0.0]), float)
             else:
-                if "force" not in it:
-                    raise FemError("Last ohne 'force'.")
+                if "force" not in it and "moment" not in it:
+                    raise FemError("Last ohne 'force' oder 'moment'.")
+                if "moment" in it:
+                    it["moment"] = np.asarray(it["moment"], float)
+                    it.setdefault("force", np.zeros(3))
                 it["force"] = np.asarray(it["force"], float)
             items.append(it)
         setup[key] = items
@@ -1009,7 +1093,7 @@ def build_model(setup, base_dir="."):
         p = resolve_path(base_dir, m["file"])
         if p.exists():
             d = np.load(p)
-            model = MeshModel(d["nodes"], d["tets"])
+            model = MeshModel(d["nodes"], d["tets"], d["body"] if "body" in d.files else None)
             log(f"Netz aus {p.name} geladen: " + mesh_stats(model.nodes, model.tets))
             return model, True
         log(f"Netzdatei {p} nicht gefunden - vernetze neu.")
@@ -1018,9 +1102,11 @@ def build_model(setup, base_dir="."):
         raise FemError(f"Geometriedatei nicht gefunden: {gp}")
     scale = UNITS.get(g.get("unit", "mm"), 1.0)
     log("Vernetze " + (gp.name if gp else "Demo-Balken") + " ...")
-    nodes, tets, _ = mesh_body(str(gp) if gp else None, m.get("h"), m.get("order", 2), scale,
-                               m.get("hmin"), m.get("curv", 12.0), m.get("refinements") or None)
-    model = MeshModel(nodes, tets)
+    nodes, tets, info = mesh_body(str(gp) if gp else None, m.get("h"), m.get("order", 2), scale,
+                                  m.get("hmin"), m.get("curv", 12.0), m.get("refinements") or None)
+    model = MeshModel(nodes, tets, info.get("body"))
+    if model.nbodies > 1:
+        log(f"{model.nbodies} Koerper (Baugruppe) erkannt.")
     log(mesh_stats(nodes, tets))
     return model, False
 
@@ -1058,11 +1144,28 @@ def resolve_ids(model, item):
     return ids
 
 
+def moment_forces(model, ids, M):
+    """Reines Moment M (N*mm) als Knotenkraefte auf den Knoten ids: f_i = w_i * (omega x r_i)
+    mit omega = J^-1 M (J = Traegheitstensor der Gewichte). Resultierende Kraft = 0."""
+    w = model.load_weights(ids)
+    P = model.nodes[ids]
+    r = P - (w[:, None] * P).sum(0)
+    J = np.einsum("i,i->", w, np.einsum("ij,ij->i", r, r)) * np.eye(3) - np.einsum("i,ij,ik->jk", w, r, r)
+    M = np.asarray(M, float)
+    omega = np.linalg.lstsq(J, M, rcond=1e-10)[0]
+    if np.linalg.norm(J @ omega - M) > 1e-6 * max(np.linalg.norm(M), 1e-30):
+        raise FemError("Das Moment ist auf dieser Auswahl nicht darstellbar (z.B. Moment um die Achse "
+                       "einer Knotenreihe). Bitte eine ausgedehntere Flaeche waehlen.")
+    return w[:, None] * np.cross(omega, r)
+
+
 def build_bc(model, setup):
     """Rueckgabe: cmask (n*3 bool), cval (n*3), F (n*3)."""
     n = 3 * model.nn
     cmask, cval, F = np.zeros(n, bool), np.zeros(n), np.zeros(n)
     for s in setup["supports"]:
+        if s.get("kind", "fixed") != "fixed":
+            continue                           # Sonderlager: siehe fem_advanced
         ids = resolve_ids(model, s)
         for k in range(3):
             if s["mask"][k]:
@@ -1070,6 +1173,11 @@ def build_bc(model, setup):
                 cval[3 * ids + k] = s["values"][k]
     for ld in setup["loads"]:
         ids = resolve_ids(model, ld)
+        if ld.get("moment") is not None:
+            f = moment_forces(model, ids, ld["moment"])
+            for k in range(3):
+                np.add.at(F, 3 * ids + k, f[:, k])
+            continue
         w = model.load_weights(ids)
         for k in range(3):
             np.add.at(F, 3 * ids + k, w * ld["force"][k])
@@ -1106,8 +1214,26 @@ class IterationSaver:
         write_vtk(self.dir / f"iter_{name}.vtk", model.nodes, model.tets, pd, {"Dichte": rho})
 
 
+def needs_advanced(setup):
+    """True, wenn das Setup Funktionen aus fem_advanced braucht (Sonderlager, Momente,
+    Kontakte, Schrauben, Plastizitaet, erweiterte Topologieoptimierung)."""
+    a = setup["analysis"]
+    t = a.get("topopt", {})
+    sym = t.get("symmetry", {})
+    return bool(
+        any(s.get("kind", "fixed") != "fixed" for s in setup["supports"])
+        or any(ld.get("moment") is not None for ld in setup["loads"])
+        or setup.get("contacts") or setup.get("bolts")
+        or a.get("nonlinear", {}).get("plasticity")
+        or (a["type"] == "topopt" and (t.get("objective", "compliance") != "compliance"
+                                       or any(sym.get(k) for k in "xyz") or t.get("extrusion"))))
+
+
 def run_analysis(setup, model, fem, callback=None, base_dir="."):
     """Statische Rechnung oder Topologieoptimierung gemaess Setup."""
+    if needs_advanced(setup):
+        import fem_advanced
+        return fem_advanced.run_advanced(setup, model, fem, callback, base_dir)
     cmask, cval, F = build_bc(model, setup)
     if not cmask.any():
         raise FemError("Kein Lager definiert.")
@@ -1168,6 +1294,26 @@ def summarize(setup, model, fem, res):
     lines = [f"max. von Mises: {vmax:.2f} MPa | max. Verschiebung: {umax:.4f} mm"]
     if res["rho"] is None and mat.get("rp") and vmax > 0:
         lines.append(f"Sicherheit Rp/von Mises: {mat['rp'] / vmax:.2f} (Spitzenwert)")
+    if res.get("eps_p") is not None:
+        lines.append(f"max. plastische Vergleichsdehnung: {float(res['eps_p'].max()):.4g}")
+    for b in res.get("bolts") or []:
+        lines.append(f"Schraube '{b['name']}': Axialkraft {b['axial']:.1f} N"
+                     + (f" (Soll {b['preload']:.1f} N)" if b.get("preload") else "")
+                     + f", Querkraft {b['shear']:.1f} N, Biegemoment {b['bending']:.1f} Nmm")
+    tot = {}
+    for c in res.get("contacts") or []:
+        lines.append(f"Kontakt '{c['name']}' ({c['type']}): {c['active']}/{c['pairs']} Paare aktiv, "
+                     f"Normalkraft {c['fn_total']:.1f} N"
+                     + (f", Reibkraft {c['ft_total']:.1f} N" if c["type"] == "friction" else ""))
+        key = c["name"].replace(" (umgekehrt)", "")
+        t = tot.setdefault(key, [0.0, 0.0, 0])
+        t[0] += c["fn_total"]
+        t[1] += c.get("ft_total", 0.0)
+        t[2] += 1
+    for key, (fn, ft, n) in tot.items():
+        if n > 1:                                   # beide Richtungen eines Kontakts: Summe = Gesamtkraft
+            lines.append(f"Kontakt '{key}' GESAMT (beide Richtungen): Normalkraft {fn:.1f} N"
+                         + (f", Reibkraft {ft:.1f} N" if ft > 0 else ""))
     m = mass_g(setup, fem, res["rho"])
     if m is not None:
         lines.append(f"Masse: {m:.1f} g" + (f" (vorher {mass_g(setup, fem):.1f} g)"
@@ -1220,6 +1366,10 @@ def result_fields(model, res):
           "von_Mises_MPa": res["vm"],
           "Lager_gesperrte_FG": res["cmask"].reshape(-1, 3).sum(1).astype(float),
           "Last_N": res["F"].reshape(-1, 3)}
+    if res.get("eps_p") is not None:
+        pd["plastische_Dehnung"] = res["eps_p"]
+    if res.get("contact") is not None:
+        pd["Kontaktkraft_N"] = res["contact"]
     cd = {"Dichte": res["rho"]} if res["rho"] is not None else None
     return pd, cd
 
@@ -1309,4 +1459,5 @@ def cli(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(cli())
+    import fem_core            # dieselbe Modulinstanz wie fem_advanced sie importiert
+    sys.exit(fem_core.cli())
